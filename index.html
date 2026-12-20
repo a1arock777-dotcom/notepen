@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>NotePen</title>
-<!-- build: 2026-12-20a (큰 스크롤 점프 기록·펜 호버 간섭/낡은 줄 올리기/관성 폭주 방지) -->
+<!-- build: 2026-12-20b (점프 기록 기준 30%·최근 스크롤 이동 20건) -->
 <style>
   :root{
     --bg: #f4f3f1;
@@ -991,7 +991,7 @@
       </div>
       <div id="finger-log" style="display:none; max-height:40vh; overflow-y:auto; margin-top:6px;"></div>
       <div style="display:flex; gap:8px; margin-top:8px;">
-        <button class="opt-btn" id="jump-log-btn" style="margin:0; justify-content:center;">📜 큰 스크롤 점프 기록</button>
+        <button class="opt-btn" id="jump-log-btn" style="margin:0; justify-content:center;">📜 큰 스크롤 점프·최근 이동 기록</button>
         <button class="opt-btn" id="jump-log-clear" style="margin:0; justify-content:center; display:none;">기록 지우기</button>
       </div>
       <div id="jump-log" style="display:none; max-height:40vh; overflow-y:auto; margin-top:6px;"></div>
@@ -1774,8 +1774,8 @@ function onFirebaseAuthReady(){
     if(show){ renderJumpLog(); box.scrollIntoView({block:'nearest'}); }
   });
   document.getElementById('jump-log-clear').addEventListener('click', ()=>{
-    try{ localStorage.removeItem(JUMP_LOG_KEY); }catch(e){}
-    renderJumpLog(); toast('큰 스크롤 점프 기록을 지웠어요');
+    try{ localStorage.removeItem(JUMP_LOG_KEY); localStorage.removeItem(MOVE_LOG_KEY); }catch(e){}
+    jumpMove = null; renderJumpLog(); toast('큰 스크롤 점프·최근 이동 기록을 지웠어요');
   });
   document.addEventListener('keydown', (e)=>{
     if(e.key === 'Escape' && m.style.display !== 'none'){ e.preventDefault(); close(); }
@@ -4034,9 +4034,19 @@ document.addEventListener('pointerdown', cancelArrowScroll, true); // 손으로 
    사용자가 일부러 한 이동(방향키·페이지 넘기기·노트 열기·확대)은 제외. 원인 갈래: 자동 줄 올리기 / 손가락 튕김(관성) / 손가락 끌기 /
    펜 호버 간섭 차단(고친 뒤 막은 횟수) / 이면지 정리 보정 어긋남 / 원인 불명(내부 변경). 이 기기의 localStorage(notepen_jump_log)에 최근 60건.
    📖 설명서 아래 [📜 큰 스크롤 점프 기록]에서 봄. */
-const JUMP_LOG_KEY = 'notepen_jump_log', JUMP_FRAC = 0.6, JUMP_WINDOW_MS = 450, JUMP_MIN_GAP_MS = 1500;
+const JUMP_LOG_KEY = 'notepen_jump_log', JUMP_FRAC = 0.3, JUMP_FRAC_LIFT = 0.6, JUMP_WINDOW_MS = 450, JUMP_MIN_GAP_MS = 1500; // 12-20b: 0.6→0.3(자동 줄 올리기는 평소에도 커서 0.6 유지)
+const MOVE_LOG_KEY = 'notepen_scroll_recent', MOVE_MIN_FRAC = 0.1, MOVE_GAP_MS = 400; // 크기와 상관없이 최근 스크롤 이동(화면 10%↑) 20건
+let jumpMove = null, jumpMoveTimer = null;
 let jumpSamples = [], jumpLastTop = null, jumpLastZoom = null, jumpLoggedAt = 0, jumpMark = null, jumpInfo = null;
 function jumpMarkSet(name, ms){ jumpMark = { name, until: performance.now() + ms }; }
+function moveLoad(){ try{ return JSON.parse(localStorage.getItem(MOVE_LOG_KEY) || '[]') || []; }catch(e){ return []; } }
+function flushJumpMove(){ // 한 번의 이동(스크롤 이벤트가 0.4초 넘게 끊기면 끝)이 화면 10% 넘었으면 최근 이동 목록에 남김
+  const m = jumpMove; jumpMove = null; jumpMoveTimer = null;
+  if(!m || !wrapEl.clientHeight || Math.abs(m.sum) < wrapEl.clientHeight * MOVE_MIN_FRAC) return;
+  const list = moveLoad();
+  list.push({ at: Date.now(), px: Math.round(m.sum), vh: wrapEl.clientHeight, ms: Math.round(m.t1 - m.t0), srcs: [...m.srcs], info: m.info || '', note: current ? (current.title || '') : '', pages: current ? current.pages.length : 0 });
+  try{ localStorage.setItem(MOVE_LOG_KEY, JSON.stringify(list.slice(-20))); }catch(e){}
+}
 function jumpLoad(){ try{ return JSON.parse(localStorage.getItem(JUMP_LOG_KEY) || '[]') || []; }catch(e){ return []; } }
 function jumpSave(list){ try{ localStorage.setItem(JUMP_LOG_KEY, JSON.stringify(list.slice(-60))); }catch(e){} }
 function jumpLogPush(rec){
@@ -4061,29 +4071,38 @@ wrapEl.addEventListener('scroll', ()=>{
   if(jumpLastTop === null || jumpLastZoom !== zoom || !current || !inNoteView()){ jumpLastTop = top; jumpLastZoom = zoom; jumpSamples = []; return; }
   const d = top - jumpLastTop; jumpLastTop = top;
   if(!d) return;
+  // 최근 스크롤 이동 목록용: 끊김 없이 이어지는 스크롤을 한 번의 이동으로 묶음
+  if(!jumpMove) jumpMove = { t0: now, t1: now, sum: 0, srcs: new Set(), info: '' };
+  jumpMove.sum += d; jumpMove.t1 = now; jumpMove.srcs.add(jumpSource());
+  if(jumpInfo && now - jumpInfo.t < 4000) jumpMove.info = jumpInfo.text;
+  clearTimeout(jumpMoveTimer); jumpMoveTimer = setTimeout(flushJumpMove, MOVE_GAP_MS);
   jumpSamples.push({ t: now, d });
   while(jumpSamples.length && now - jumpSamples[0].t > JUMP_WINDOW_MS) jumpSamples.shift();
   const sum = jumpSamples.reduce((a, x)=> a + x.d, 0), vh = wrapEl.clientHeight;
   if(Math.abs(sum) < vh * JUMP_FRAC || now - jumpLoggedAt < JUMP_MIN_GAP_MS) return;
   const src = jumpSource();
   if(src === 'arrow' || src === 'page' || src === 'open' || src === 'trim'){ jumpSamples = []; return; } // 일부러 한 이동
+  if(src === 'autolift' && Math.abs(sum) < vh * JUMP_FRAC_LIFT) return; // 자동 줄 올리기는 평소에도 화면의 40~70%라 60%↑만
   jumpLoggedAt = now; jumpSamples = [];
   jumpLogPush({ src, px: Math.round(sum), info: (jumpInfo && now - jumpInfo.t < 4000) ? jumpInfo.text : '' });
 }, {passive:true});
 function renderJumpLog(){
   const box = document.getElementById('jump-log');
   if(!box) return;
-  const list = jumpLoad().slice().reverse();
-  if(!list.length){ box.innerHTML = '<div class="guide-note">아직 기록이 없어요. 스크롤이 화면 높이의 60% 넘게 갑자기 움직이면 여기에 쌓여요.</div>'; return; }
-  const names = { autolift:'자동 줄 올리기', momentum:'손가락 튕김(관성 스크롤)', pan:'손가락 끌기', 'pen-hover':'펜 호버 간섭(막음)', trim:'이면지 정리 보정 어긋남', other:'원인 불명(내부 변경)' };
+  flushJumpMove(); // 지금 막 끝난 이동도 목록에 들어가게
+  const names = { autolift:'자동 줄 올리기', momentum:'손가락 튕김(관성 스크롤)', pan:'손가락 끌기', 'pen-hover':'펜 호버 간섭(막음)', trim:'이면지 정리', other:'원인 불명(내부 변경)', arrow:'방향키 이동', page:'페이지 이동(▲▼·점프)', open:'노트 열기·복원' };
   const pad = n=> String(n).padStart(2,'0');
   const esc = t=> String(t).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-  box.innerHTML = list.map(r=>{
-    const d = new Date(r.at);
-    const when = (d.getMonth()+1) + '/' + d.getDate() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
-    const pct = r.vh ? Math.round(Math.abs(r.px) / r.vh * 100) : 0;
-    return '<div class="guide-row"><div class="guide-k">' + when + '<br><b>' + (r.px > 0 ? '↓ ' : '↑ ') + Math.abs(r.px) + 'px</b> (화면의 ' + pct + '%)</div><div class="guide-d"><b>' + esc(names[r.src] || r.src) + '</b>' + (r.info ? '<br>' + esc(r.info) : '') + '<br>' + esc(r.note || '') + ' (' + (r.pages || 0) + '쪽)</div></div>';
-  }).join('');
+  const when = at=>{ const d = new Date(at); return (d.getMonth()+1) + '/' + d.getDate() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); };
+  const pctOf = r=> r.vh ? Math.round(Math.abs(r.px) / r.vh * 100) : 0;
+  const jumps = jumpLoad().slice().reverse(), moves = moveLoad().slice().reverse();
+  let html = '<div class="guide-sec">큰 점프 (화면의 30%↑ 갑작스런 이동)</div>';
+  html += jumps.length ? jumps.map(r=> '<div class="guide-row"><div class="guide-k">' + when(r.at) + '<br><b>' + (r.px > 0 ? '↓ ' : '↑ ') + Math.abs(r.px) + 'px</b> (화면의 ' + pctOf(r) + '%)</div><div class="guide-d"><b>' + esc(names[r.src] || r.src) + '</b>' + (r.info ? '<br>' + esc(r.info) : '') + '<br>' + esc(r.note || '') + ' (' + (r.pages || 0) + '쪽)</div></div>').join('')
+                     : '<div class="guide-note">아직 없어요.</div>';
+  html += '<div class="guide-sec">최근 스크롤 이동 20건 (화면의 10%↑, 크기와 상관없이)</div>';
+  html += moves.length ? moves.map(r=> '<div class="guide-row"><div class="guide-k">' + when(r.at) + '<br><b>' + (r.px > 0 ? '↓ ' : '↑ ') + Math.abs(r.px) + 'px</b> (' + pctOf(r) + '%)<br>' + (r.ms / 1000).toFixed(1) + '초</div><div class="guide-d"><b>' + esc((r.srcs || []).map(x=> names[x] || x).join(' + ')) + '</b>' + (r.info ? '<br>' + esc(r.info) : '') + '<br>' + esc(r.note || '') + ' (' + (r.pages || 0) + '쪽)</div></div>').join('')
+                     : '<div class="guide-note">아직 없어요. 스크롤이 화면의 10% 넘게 움직이면 여기에 쌓여요.</div>';
+  box.innerHTML = html;
 }
 function toggleInkPred(){
   INK_LAB = !INK_LAB;
@@ -8720,7 +8739,7 @@ function updateThumbnailSoon(){
    - 파일 앞 2KB만 Range로 받아 확인하므로 데이터를 거의 안 씀(서버가 Range를 무시해도 동작은 함)
    - 캐시를 확실히 피하려고 일회용 ?nc= 를 붙여서 받음(브라우저가 그 주소를 캐시해도 다음엔 다른 번호라 무해)
    - GitHub Pages는 max-age=600이라 그냥 둬도 10분 뒤엔 새 파일을 받지만, 그걸 기다리지 않고 알려주기 위함 */
-const APP_BUILD = '2026-12-20a';
+const APP_BUILD = '2026-12-20b';
 const UPDATE_RECHECK_MS = 10 * 60 * 1000;
 let updateBannerShown = false, lastUpdateCheck = 0;
 function appBaseUrl(){ return location.pathname.replace(/[^/]*$/, ''); }
