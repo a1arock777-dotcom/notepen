@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>NotePen</title>
-<!-- build: 2026-12-18d (이면지 이동 키를 RDFG에서 TFGH로 변경) -->
+<!-- build: 2026-12-20a (큰 스크롤 점프 기록·펜 호버 간섭/낡은 줄 올리기/관성 폭주 방지) -->
 <style>
   :root{
     --bg: #f4f3f1;
@@ -231,7 +231,7 @@
   #modal-guide .modal{ max-width:600px; max-height:88vh; display:flex; flex-direction:column; padding:18px 18px 10px; }
   #guide-body{ overflow-y:auto; flex:1 1 auto; margin:0 -4px; padding:0 4px; overscroll-behavior:contain; }
   /* 기록 목록은 스크롤 상자라 flex 안에서 높이 0까지 줄어들어 안 보였음(10-28) → 줄지 않게 하고 설명서 쪽이 대신 줄어듦 */
-  #stall-log, #finger-log{ flex:0 0 auto; overscroll-behavior:contain; }
+  #stall-log, #finger-log, #jump-log{ flex:0 0 auto; overscroll-behavior:contain; }
   #guide-body{ min-height:60px; }
   .guide-sec{ margin:14px 0 4px; font-size:13.5px; font-weight:800; color:var(--accent-2); }
   .guide-sec:first-child{ margin-top:4px; }
@@ -990,6 +990,11 @@
         <button class="opt-btn" id="finger-log-clear" style="margin:0; justify-content:center; display:none;">기록 지우기</button>
       </div>
       <div id="finger-log" style="display:none; max-height:40vh; overflow-y:auto; margin-top:6px;"></div>
+      <div style="display:flex; gap:8px; margin-top:8px;">
+        <button class="opt-btn" id="jump-log-btn" style="margin:0; justify-content:center;">📜 큰 스크롤 점프 기록</button>
+        <button class="opt-btn" id="jump-log-clear" style="margin:0; justify-content:center; display:none;">기록 지우기</button>
+      </div>
+      <div id="jump-log" style="display:none; max-height:40vh; overflow-y:auto; margin-top:6px;"></div>
       <button class="modal-close" id="modal-guide-close">닫기</button>
     </div>
   </div>
@@ -1690,6 +1695,7 @@ function handleOpenNoteRemoteChange(){
 }
 // 열어둔 노트를 저장소의 최신 내용으로 다시 읽어 화면까지 갱신. 보던 쪽·스크롤·배율은 그대로 유지.
 async function reloadOpenNotebook(){
+  jumpMarkSet('open', 2500);
   if(!current) return;
   const id = current.id;
   const all = await dbGetAll();
@@ -1760,6 +1766,16 @@ function onFirebaseAuthReady(){
   document.getElementById('finger-log-clear').addEventListener('click', ()=>{
     try{ localStorage.removeItem(FINGER_LOG_KEY); }catch(e){}
     renderFingerLog(); toast('손가락 이동 실패 기록을 지웠어요');
+  });
+  document.getElementById('jump-log-btn').addEventListener('click', ()=>{
+    const box = document.getElementById('jump-log'), clr = document.getElementById('jump-log-clear');
+    const show = box.style.display === 'none';
+    box.style.display = show ? 'block' : 'none'; clr.style.display = show ? '' : 'none';
+    if(show){ renderJumpLog(); box.scrollIntoView({block:'nearest'}); }
+  });
+  document.getElementById('jump-log-clear').addEventListener('click', ()=>{
+    try{ localStorage.removeItem(JUMP_LOG_KEY); }catch(e){}
+    renderJumpLog(); toast('큰 스크롤 점프 기록을 지웠어요');
   });
   document.addEventListener('keydown', (e)=>{
     if(e.key === 'Escape' && m.style.display !== 'none'){ e.preventDefault(); close(); }
@@ -2983,6 +2999,7 @@ function maybeScratchPrefill(){
 }
 
 async function openNotebook(id, targetPage, targetShortcutId){
+  jumpMarkSet('open', 2500);
   const all = await dbGetAll();
   const found = all.find(n=>n.id===id);
   // 찾는 노트가 없으면(예: 바로가기 아이콘이 가리키던 노트가 삭제된 경우) 지금 보던 노트를 그대로 유지함
@@ -3619,6 +3636,7 @@ function updatePageIndicatorFromScroll(){
 function scrollToPage(idx){
   const block = stackEl.querySelector(`.page-block[data-page-idx="${idx}"]`);
   if(!block) return;
+  jumpMarkSet('page', 900);
   // 페이지 번호를 입력해서 멀리 점프할 때 'smooth'로 애니메이션하면, 스크롤이 지나가는 중간의
   // 모든 페이지가 화면 근처를 스쳐 지나가면서 IntersectionObserver에 걸려 전부 고해상도로
   // 그려져버림(예: 1페이지 -> 114페이지로 이동하면 그 사이 113페이지가 전부 그려짐) -> 메모리 부족으로
@@ -3795,10 +3813,11 @@ const AUTOLIFT_KEY = 'notepen_autolift', AUTOLIFT_MIN_PX = 24, AUTOLIFT_TARGET =
 let autoLiftOn = true;
 try{ autoLiftOn = localStorage.getItem(AUTOLIFT_KEY) !== '0'; }catch(e){}
 let autoLiftTimer = null, autoLiftGroupBottom = null, autoLiftStrokeBottom = null, autoLiftAnim = null;
+let autoLiftRefScroll = 0, autoLiftStrokeTop = null, autoLiftStrokes = []; // 펜을 뗀 순간의 스크롤 위치·그 무리의 획들(2026-12-20: 올라가는 양이 틀어지는 걸 막고 원인 기록용)
 function toggleAutoLift(){
   autoLiftOn = !autoLiftOn;
   try{ localStorage.setItem(AUTOLIFT_KEY, autoLiftOn ? '1' : '0'); }catch(e){}
-  clearTimeout(autoLiftTimer); autoLiftGroupBottom = null; hideLiftRing();
+  clearTimeout(autoLiftTimer); autoLiftGroupBottom = null; autoLiftStrokes = []; hideLiftRing();
   toast(autoLiftOn ? '이면지 자동 줄 올리기 켬 — 한 줄 쓰고 2초 쉬면 그 줄이 위로 올라가요 (Ctrl+M으로 끄기)' : '이면지 자동 줄 올리기 끔 (Ctrl+M으로 다시 켜기)');
 }
 function autoLiftActive(){
@@ -3809,17 +3828,24 @@ document.addEventListener('pointerdown', (e)=>{
   clearTimeout(autoLiftTimer); autoLiftTimer = null; // 이어 쓰는 중 — 올리지 않음
   if(!(e.target instanceof Element && e.target.closest('.np-lift-ring'))) hideLiftRing();
   autoLiftStrokeBottom = (e.target && e.target.closest && e.target.closest('#page-stack')) ? e.clientY : null;
+  autoLiftStrokeTop = autoLiftStrokeBottom;
 }, true);
 document.addEventListener('pointermove', (e)=>{
   if(e.pointerType !== 'pen' || !e.buttons || autoLiftStrokeBottom === null) return;
   if(e.clientY > autoLiftStrokeBottom) autoLiftStrokeBottom = e.clientY;
+  if(autoLiftStrokeTop !== null && e.clientY < autoLiftStrokeTop) autoLiftStrokeTop = e.clientY;
 }, {capture:true, passive:true});
 document.addEventListener('pointerup', (e)=>{
   if(e.pointerType !== 'pen' || autoLiftStrokeBottom === null) return;
   const bottom = Math.max(autoLiftStrokeBottom, e.clientY);
-  autoLiftStrokeBottom = null;
+  const top = Math.min(autoLiftStrokeTop === null ? bottom : autoLiftStrokeTop, e.clientY);
+  autoLiftStrokeBottom = null; autoLiftStrokeTop = null;
   // 필기 도구로 그은 획만(지우개·이동·올가미·도형 등은 제외). 캡처 단계라 onPointerUp보다 먼저 돌아 activeAction이 아직 남아 있음
   if(!autoLiftActive() || !['pen','pencil','highlight'].includes(activeAction)) return;
+  if(autoLiftGroupBottom !== null && Math.abs(wrapEl.scrollTop - autoLiftRefScroll) > 24){ autoLiftGroupBottom = null; autoLiftStrokes = []; } // 그 사이 화면이 옮겨졌으면 앞 획의 화면 위치는 낡은 값 — 버림
+  autoLiftRefScroll = wrapEl.scrollTop;
+  autoLiftStrokes.push({ b: Math.round(bottom), h: Math.round(bottom - top) });
+  if(autoLiftStrokes.length > 12) autoLiftStrokes.shift();
   autoLiftGroupBottom = (autoLiftGroupBottom === null) ? bottom : Math.max(autoLiftGroupBottom, bottom);
   clearTimeout(autoLiftTimer);
   autoLiftTimer = setTimeout(runAutoLift, AUTOLIFT_IDLE_MS);
@@ -3829,6 +3855,7 @@ function runAutoLift(){
   autoLiftTimer = null;
   hideLiftRing();
   const bottom = autoLiftGroupBottom; autoLiftGroupBottom = null;
+  const strokes = autoLiftStrokes; autoLiftStrokes = [];
   if(bottom === null || !autoLiftActive() || drawing || pinchActive) return;
   if(editingText || selection) return; // 글상자 편집·올가미 선택 중엔 화면을 움직이지 않음
   const wr = wrapEl.getBoundingClientRect();
@@ -3844,6 +3871,9 @@ function runAutoLift(){
   delta = Math.min(delta, Math.max(0, wrapEl.scrollHeight - wrapEl.clientHeight - wrapEl.scrollTop));
   if(delta <= 0) return;
   const from = wrapEl.scrollTop, to = from + delta, t0 = performance.now();
+  // 큰 점프 기록용 설명: 몇 획을 근거로, 쓴 줄 아래 끝이 화면 몇 % 자리였고, 점 같은 작은 획이 섞였는지
+  jumpMarkSet('autolift', 900);
+  jumpInfo = { t: t0, text: '획 ' + strokes.length + '개 · 쓴 줄 아래 끝이 화면 ' + Math.round((bottom - wr.top) / wr.height * 100) + '% 자리 · 작은 획(점) ' + strokes.filter(x=> x.h < 12).length + '개 · 마지막 획 높이 ' + (strokes.length ? strokes[strokes.length-1].h : 0) + 'px · 올린 양 ' + Math.round(delta) + 'px' };
   cancelAnimationFrame(autoLiftAnim);
   const step = (now)=>{
     if(drawing){ wrapEl.scrollTop = to; autoLiftAnim = null; return; } // 그새 다시 쓰기 시작하면 바로 끝 위치로
@@ -3908,7 +3938,7 @@ function hideLiftRing(){
 }
 function holdAutoLift(){
   clearTimeout(autoLiftTimer); autoLiftTimer = null;
-  autoLiftGroupBottom = null;
+  autoLiftGroupBottom = null; autoLiftStrokes = [];
   const el = liftRingEl;
   if(!el) return;
   const fg = el.querySelector('.np-lift-fg');
@@ -3999,6 +4029,62 @@ function arrowKeyScroll(e){
   return true;
 }
 document.addEventListener('pointerdown', cancelArrowScroll, true); // 손으로 잡으면 키 이동은 멈춤
+/* ================= 큰 스크롤 점프 기록 (2026-12-20) =================
+   "가끔 스크롤이 갑자기 많이 내려간다"의 원인을 실기기에서 보려고 넣음. 0.45초 안에 노트 화면이 화면 높이의 60% 넘게 움직이면 기록.
+   사용자가 일부러 한 이동(방향키·페이지 넘기기·노트 열기·확대)은 제외. 원인 갈래: 자동 줄 올리기 / 손가락 튕김(관성) / 손가락 끌기 /
+   펜 호버 간섭 차단(고친 뒤 막은 횟수) / 이면지 정리 보정 어긋남 / 원인 불명(내부 변경). 이 기기의 localStorage(notepen_jump_log)에 최근 60건.
+   📖 설명서 아래 [📜 큰 스크롤 점프 기록]에서 봄. */
+const JUMP_LOG_KEY = 'notepen_jump_log', JUMP_FRAC = 0.6, JUMP_WINDOW_MS = 450, JUMP_MIN_GAP_MS = 1500;
+let jumpSamples = [], jumpLastTop = null, jumpLastZoom = null, jumpLoggedAt = 0, jumpMark = null, jumpInfo = null;
+function jumpMarkSet(name, ms){ jumpMark = { name, until: performance.now() + ms }; }
+function jumpLoad(){ try{ return JSON.parse(localStorage.getItem(JUMP_LOG_KEY) || '[]') || []; }catch(e){ return []; } }
+function jumpSave(list){ try{ localStorage.setItem(JUMP_LOG_KEY, JSON.stringify(list.slice(-60))); }catch(e){} }
+function jumpLogPush(rec){
+  rec.at = Date.now(); rec.note = current ? (current.title || '') : ''; rec.pages = current ? current.pages.length : 0; rec.vh = wrapEl.clientHeight;
+  const list = jumpLoad(); list.push(rec); jumpSave(list);
+}
+function jumpSource(){
+  const now = performance.now();
+  if(jumpMark && now < jumpMark.until) return jumpMark.name;
+  if(momentumRAF) return 'momentum';
+  if(autoLiftAnim) return 'autolift';
+  if(arrowAnim) return 'arrow';
+  if(panStart) return 'pan';
+  return 'other';
+}
+function cancelLiftBecauseScrolled(){ // 줄 올리기 대기 중에 화면이 다른 데로 옮겨졌으면(손가락·관성·방향키 등) 낡은 위치로 올리지 않음
+  clearTimeout(autoLiftTimer); autoLiftTimer = null; autoLiftGroupBottom = null; autoLiftStrokes = []; hideLiftRing();
+}
+wrapEl.addEventListener('scroll', ()=>{
+  const top = wrapEl.scrollTop, now = performance.now();
+  if(autoLiftTimer && Math.abs(top - autoLiftRefScroll) > 24) cancelLiftBecauseScrolled();
+  if(jumpLastTop === null || jumpLastZoom !== zoom || !current || !inNoteView()){ jumpLastTop = top; jumpLastZoom = zoom; jumpSamples = []; return; }
+  const d = top - jumpLastTop; jumpLastTop = top;
+  if(!d) return;
+  jumpSamples.push({ t: now, d });
+  while(jumpSamples.length && now - jumpSamples[0].t > JUMP_WINDOW_MS) jumpSamples.shift();
+  const sum = jumpSamples.reduce((a, x)=> a + x.d, 0), vh = wrapEl.clientHeight;
+  if(Math.abs(sum) < vh * JUMP_FRAC || now - jumpLoggedAt < JUMP_MIN_GAP_MS) return;
+  const src = jumpSource();
+  if(src === 'arrow' || src === 'page' || src === 'open' || src === 'trim'){ jumpSamples = []; return; } // 일부러 한 이동
+  jumpLoggedAt = now; jumpSamples = [];
+  jumpLogPush({ src, px: Math.round(sum), info: (jumpInfo && now - jumpInfo.t < 4000) ? jumpInfo.text : '' });
+}, {passive:true});
+function renderJumpLog(){
+  const box = document.getElementById('jump-log');
+  if(!box) return;
+  const list = jumpLoad().slice().reverse();
+  if(!list.length){ box.innerHTML = '<div class="guide-note">아직 기록이 없어요. 스크롤이 화면 높이의 60% 넘게 갑자기 움직이면 여기에 쌓여요.</div>'; return; }
+  const names = { autolift:'자동 줄 올리기', momentum:'손가락 튕김(관성 스크롤)', pan:'손가락 끌기', 'pen-hover':'펜 호버 간섭(막음)', trim:'이면지 정리 보정 어긋남', other:'원인 불명(내부 변경)' };
+  const pad = n=> String(n).padStart(2,'0');
+  const esc = t=> String(t).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  box.innerHTML = list.map(r=>{
+    const d = new Date(r.at);
+    const when = (d.getMonth()+1) + '/' + d.getDate() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    const pct = r.vh ? Math.round(Math.abs(r.px) / r.vh * 100) : 0;
+    return '<div class="guide-row"><div class="guide-k">' + when + '<br><b>' + (r.px > 0 ? '↓ ' : '↑ ') + Math.abs(r.px) + 'px</b> (화면의 ' + pct + '%)</div><div class="guide-d"><b>' + esc(names[r.src] || r.src) + '</b>' + (r.info ? '<br>' + esc(r.info) : '') + '<br>' + esc(r.note || '') + ' (' + (r.pages || 0) + '쪽)</div></div>';
+  }).join('');
+}
 function toggleInkPred(){
   INK_LAB = !INK_LAB;
   if(!INK_LAB) clearPrediction(); // 끄는 순간 떠 있던 예측선도 지움
@@ -4198,6 +4284,7 @@ function trimScratchPages(){
     if(sc.linkedNotebookId === current.id && typeof sc.linkedPage === 'number') sc.linkedPage = Math.max(0, sc.linkedPage - k);
     if(sc.pair && sc.pair.noteId === current.id && typeof sc.pair.pageIdx === 'number') sc.pair.pageIdx = Math.max(0, sc.pair.pageIdx - k);
   }));
+  const stBefore = wrapEl.scrollTop; jumpMarkSet('trim', 800);
   current.pages = keep;
   for(let i = 0; i < k; i++){ if(lazyObserver) lazyObserver.unobserve(blocks[i]); blocks[i].remove(); }
   blocks.slice(k).forEach((b, j)=>{
@@ -4209,6 +4296,9 @@ function trimScratchPages(){
   syncStackFootprint();
   // 브라우저의 스크롤 고정(scroll anchoring)이 먼저 보정할 수도 있어, 지운 높이를 빼지 않고 '남은 첫 쪽이 원래 자리로' 오도록 맞춤
   wrapEl.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+  autoLiftRefScroll += wrapEl.scrollTop - stBefore; // 지운 높이만큼 스크롤 위치도 같이 옮겨졌으니 줄 올리기 기준 위치도 같이
+  const trimResidual = Math.round(anchor.getBoundingClientRect().top - anchorTop);
+  if(Math.abs(trimResidual) > 30) jumpLogPush({ src:'trim', px: trimResidual, info:'이면지 위쪽 ' + k + '쪽을 지운 뒤 보던 화면이 원래 자리로 안 돌아옴' });
   curPage = Math.max(0, curPage - k);
   if(activePageIdx >= k) activePageIdx -= k; else activePageIdx = 0;
   // 되돌리기 기록도 쪽 번호를 당기고, 지운 쪽 기록은 버림
@@ -5569,7 +5659,7 @@ function onPointerDown(e){
         }
       }
     }
-    panStart = {x:e.clientX, y:e.clientY, sl:wrapEl.scrollLeft, st:wrapEl.scrollTop};
+    panStart = {x:e.clientX, y:e.clientY, sl:wrapEl.scrollLeft, st:wrapEl.scrollTop, id:e.pointerId, foreign:0, hypo:0};
     panOverscrollTriggered = false;
     panVelSamples = [{x:e.clientX, y:e.clientY, t:performance.now()}]; // 관성 스크롤 속도 계산용 시작 샘플
     return;
@@ -5621,6 +5711,23 @@ let panVelSamples = [];
 let momentumRAF = null;
 function stopMomentumScroll(){
   if(momentumRAF){ cancelAnimationFrame(momentumRAF); momentumRAF = null; }
+}
+/* 손을 뗀 순간의 관성 속도. 손가락이 닿자마자 거의 같은 시각에 멀리 찍힌 점 두 개(손바닥이 스치는 등)로 속도를 재면
+   수십 px/ms가 나와 화면이 몇 장씩 날아갔음(2026-12-20) → ①재는 시간이 너무 짧으면(10ms 미만) 관성 없음 ②미끄러지는 총거리가 화면 높이의 1.2배를 넘지 않게 속도 상한.
+   (미끄러지는 총거리 ≈ 속도 × 333) */
+const MOMENTUM_MIN_SPAN_MS = 10, MOMENTUM_MAX_VIEWPORTS = 1.2;
+function panMomentumVelocity(samples){
+  const first = samples[0], last = samples[samples.length - 1];
+  if(!first || !last) return null;
+  const dt = last.t - first.t;
+  if(!(dt >= MOMENTUM_MIN_SPAN_MS)) return null;
+  let vx = (last.x - first.x) / dt, vy = (last.y - first.y) / dt;
+  if(!(Math.abs(vx) > 0.03 || Math.abs(vy) > 0.03)) return null;
+  const capY = MOMENTUM_MAX_VIEWPORTS * wrapEl.clientHeight / 333, capX = MOMENTUM_MAX_VIEWPORTS * wrapEl.clientWidth / 333;
+  const rawY = vy;
+  vx = Math.max(-capX, Math.min(capX, vx)); vy = Math.max(-capY, Math.min(capY, vy));
+  jumpInfo = { t: performance.now(), text: '손을 뗄 때 속도 ' + Math.abs(rawY).toFixed(2) + 'px/ms' + (Math.abs(rawY) > capY ? '(너무 빨라 ' + capY.toFixed(2) + '로 제한)' : '') + ' → 예상 미끄러짐 ' + Math.round(Math.abs(vy) * 333) + 'px' };
+  return { vx, vy };
 }
 function startMomentumScroll(vx, vy){
   // vx, vy: 손을 뗀 순간의 포인터 속도(px/ms). 스크롤은 포인터 이동과 반대 방향으로 움직이므로 부호를 반대로 적용.
@@ -5702,6 +5809,13 @@ function onPointerMove(e){
     return;
   }
   if(activeAction==='pan' && panStart){
+    /* 끄는 손가락이 아닌 다른 포인터(S펜을 화면 가까이 든 호버 움직임, 다른 손가락 등)의 좌표로 화면을 옮기면
+       그 좌표와의 차이만큼 화면이 한순간에 크게 튀었음(2026-12-20 수정). 처음 닿은 포인터만 따르고, 무시한 건 기록용으로 셈 */
+    if(e.pointerId !== panStart.id){
+      panStart.foreign++;
+      panStart.hypo = Math.max(panStart.hypo, Math.abs(panStart.st - (e.clientY - panStart.y) - wrapEl.scrollTop));
+      return;
+    }
     const targetTop = panStart.st - (e.clientY - panStart.y);
     wrapEl.scrollLeft = panStart.sl - (e.clientX - panStart.x);
     wrapEl.scrollTop = targetTop;
@@ -5803,6 +5917,8 @@ function onPointerUp(e){
     return;
   }
 
+  // 끄는 중에 다른 포인터(펜 호버 끝 등)가 떨어졌다고 끄기를 끝내거나 낡은 속도로 관성을 일으키지 않음
+  if(panStart && activeAction==='pan' && e.pointerId !== panStart.id) return;
   // 손가락 두 번 톡톡(더블탭) -> 페이지 폭 맞춤
   if(e.pointerType==='touch' && touchDownInfo){
     const moved = dist(touchDownInfo, {x:e.clientX, y:e.clientY});
@@ -5826,13 +5942,11 @@ function onPointerUp(e){
     // 손을 뗀 순간까지의 최근(80ms 이내) 포인터 속도로 관성 스크롤을 시작함
     const nowT = performance.now();
     while(panVelSamples.length > 1 && nowT - panVelSamples[0].t > 80) panVelSamples.shift();
-    const first = panVelSamples[0], last = panVelSamples[panVelSamples.length-1];
-    if(first && last && last.t > first.t){
-      const dt = last.t - first.t;
-      const vx = (last.x - first.x) / dt;
-      const vy = (last.y - first.y) / dt;
-      if(Math.abs(vx) > 0.03 || Math.abs(vy) > 0.03) startMomentumScroll(vx, vy);
+    if(panStart.foreign && panStart.hypo >= wrapEl.clientHeight * JUMP_FRAC){
+      jumpLogPush({ src:'pen-hover', px: Math.round(panStart.hypo), info:'손가락으로 끄는 중 다른 포인터(펜 호버 등)의 움직임 ' + panStart.foreign + '번이 끼어들었지만 무시함 — 예전에는 이때 화면이 이만큼 튀었음' });
     }
+    const mv = panMomentumVelocity(panVelSamples);
+    if(mv) startMomentumScroll(mv.vx, mv.vy);
     panVelSamples = [];
   }
   panStart = null;
@@ -8606,7 +8720,7 @@ function updateThumbnailSoon(){
    - 파일 앞 2KB만 Range로 받아 확인하므로 데이터를 거의 안 씀(서버가 Range를 무시해도 동작은 함)
    - 캐시를 확실히 피하려고 일회용 ?nc= 를 붙여서 받음(브라우저가 그 주소를 캐시해도 다음엔 다른 번호라 무해)
    - GitHub Pages는 max-age=600이라 그냥 둬도 10분 뒤엔 새 파일을 받지만, 그걸 기다리지 않고 알려주기 위함 */
-const APP_BUILD = '2026-12-18d';
+const APP_BUILD = '2026-12-20a';
 const UPDATE_RECHECK_MS = 10 * 60 * 1000;
 let updateBannerShown = false, lastUpdateCheck = 0;
 function appBaseUrl(){ return location.pathname.replace(/[^/]*$/, ''); }
